@@ -1,4 +1,4 @@
-"""Ten English requests rank this book in Tool Search top 5, beside Hermes core tools."""
+"""Ten English requests rank this plugin in Tool Search top 5, beside Hermes core tools."""
 import importlib.util
 import os
 import subprocess
@@ -6,10 +6,6 @@ import sys
 from pathlib import Path
 
 QUERIES = ['Japan population statistics', 'e-Stat census', 'Japan household statistics', 'Japan consumer price index', 'wage statistics by prefecture', 'official Japan statistics', 'e-Stat population table', 'Japan CPI', 'prefecture population estimate', 'Japan establishment census']
-
-_VENV = Path.home() / "takeshitgal/.harness/venv/v0222/bin/python"
-_HERMES = Path.home() / "takeshitgal/.harness/src/v0222"
-
 
 class _Ctx:
     def __init__(self):
@@ -38,6 +34,14 @@ class _Ctx:
         return _noop
 
 
+def _hermes_paths():
+    python = os.environ.get("HERMES_AGENT_PYTHON", "")
+    src = os.environ.get("HERMES_AGENT_SRC", "")
+    if python and src and Path(python).is_file() and Path(src).is_dir():
+        return python, src
+    return None
+
+
 def _load():
     root = Path(__file__).resolve().parents[1]
     key = "recall_" + root.name.replace("-", "_")
@@ -52,9 +56,17 @@ def _load():
 
 
 def _measure():
-    os.environ.setdefault(
-        "HERMES_HOME", str(Path.home() / "takeshitgal/ship/_toolsearch/_empty_home"))
-    sys.path.insert(0, str(_HERMES))
+    found = _hermes_paths()
+    if found is None:
+        print("MISSING_HERMES")
+        return 0
+    _python, src = found
+    home = os.environ.get("HERMES_HOME", "")
+    if not home:
+        print("MISSING_HOME")
+        return 1
+    Path(home).mkdir(parents=True, exist_ok=True)
+    sys.path.insert(0, src)
     from toolsets import _HERMES_CORE_TOOLS
     import model_tools  # noqa: F401
     from tools.registry import registry
@@ -83,8 +95,22 @@ def _measure():
     return hits
 
 
-def test_ten_queries_in_top_five():
-    proc = subprocess.run([str(_VENV), str(Path(__file__).resolve())], capture_output=True, text=True)
+def test_ten_queries_in_top_five(tmp_path):
+    import pytest
+
+    found = _hermes_paths()
+    if found is None:
+        pytest.skip(
+            "Set HERMES_AGENT_PYTHON and HERMES_AGENT_SRC to rank this plugin against Hermes core tools."
+        )
+    python, src = found
+    env = os.environ.copy()
+    env["HERMES_HOME"] = str(tmp_path / "empty-home")
+    env["HERMES_AGENT_PYTHON"] = python
+    env["HERMES_AGENT_SRC"] = src
+    proc = subprocess.run(
+        [python, str(Path(__file__).resolve())], capture_output=True, text=True, env=env,
+    )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip().splitlines()[-1] == "10/10"
 

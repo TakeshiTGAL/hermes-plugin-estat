@@ -1,6 +1,6 @@
-"""Tool Search の既定で、この本の skill が system prompt の一覧に出る。
+"""With default Tool Search, this plugin's skill is listed in the system prompt.
 
-モデルは呼ばない。ネットワークへは出ない。v0.22.2 の Python が無いときは skip する。
+The model is not called. No network calls are made. Skip when HERMES_AGENT_PYTHON is unset.
 """
 from __future__ import annotations
 
@@ -12,12 +12,13 @@ import tempfile
 from pathlib import Path
 
 
-def _v0222_python() -> Path | None:
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        python = parent / ("." + "harness") / "venv" / "v0222" / "bin" / "python"
-        if python.is_file():
-            return python
+def _agent_python() -> Path | None:
+    raw = os.environ.get("HERMES_AGENT_PYTHON", "").strip()
+    if not raw:
+        return None
+    path = Path(raw)
+    if path.is_file():
+        return path
     return None
 
 
@@ -76,9 +77,8 @@ def _child() -> int:
         "ALL_PROXY": "http://127.0.0.1:9",
         "NO_PROXY": "",
     })
-    # hermes plugins install は、有効化のときに単独の Python を
-    # hermes-assets から取る。ここは file:// の git を一時の家へ clone し、
-    # config で有効にする。tool_search は書かない（既定の auto）。
+    # Clone the file tree into a temporary home and enable it in config.
+    # Do not set tool_search, so the default auto mode stays in effect.
     plugin_name = expected[0].split(":", 1)[0]
     dest = home / "plugins" / plugin_name
     dest.parent.mkdir(parents=True)
@@ -121,9 +121,9 @@ def _child() -> int:
 def test_skill_is_listed_under_default_tool_search():
     import pytest
 
-    python = _v0222_python()
+    python = _agent_python()
     if python is None:
-        pytest.skip("v0.22.2 の Python が無いので、system prompt の skill 一覧は組み立てていない")
+        pytest.skip("Set HERMES_AGENT_PYTHON to build the system prompt skill list.")
     repo = Path(__file__).resolve().parents[1]
     proc = subprocess.run(
         [str(python), str(Path(__file__).resolve()), str(repo), str(python)],

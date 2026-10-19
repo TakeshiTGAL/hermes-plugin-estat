@@ -9,7 +9,7 @@ import yaml
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 TOOL_NAMES = ["estat_search_tables", "estat_table_info", "estat_get_data"]
 SKILL_NAME = "japan-statistics"
-SKILL_LEAD = "日本の公的な数字を聞かれたら、web_search の前に tool_search で e-Stat の道具を探し、tool_call で呼ぶ。"
+SKILL_LEAD = "When someone asks for an official Japanese statistic, use tool_search to find the e-Stat tools before web_search, then call them with tool_call."
 # Same sentence end as Hermes v0.22 tools/tool_search_catalog.py _short_desc.
 _SENTENCE_END_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)[.!?](?=\s|$)")
 
