@@ -13,14 +13,14 @@ Hermes: Tokyo 14,047,594 people, Japan 126,146,099 (2020 Census, as of 1 October
 ## Install
 
 1. Get a free e-Stat application ID ([how](#getting-an-application-id)).
-2. Install and enable the plugin. Hermes asks for `ESTAT_APP_ID` and saves it to `~/.hermes/.env`:
+2. Install and enable the plugin. Hermes asks for `ESTAT_APP_ID` and saves it to the active profile's `.env` (`~/.hermes/.env`, or `~/.hermes/profiles/<name>/.env` for a named profile):
    ```bash
    hermes plugins install TakeshiTGAL/hermes-plugin-estat --enable
    ```
    Once the plugin is listed in the Hermes plugin catalog, `hermes plugins install jp-estat --enable` works too. To try a local copy instead, run `hermes plugins install "file://$PWD" --enable` inside a clone of this repository.
 3. Start a new Hermes session (run `hermes gateway restart` if you use the messaging gateway) and ask a question.
 
-Works with Hermes Agent 0.18 or later (tested on 0.18.0 and on the main branch of 2 October 2026).
+Works with Hermes Agent 0.21.4 or later. A proxy set in the environment is not used, so the application ID is not sent to it.
 
 ## What you can ask
 
@@ -39,6 +39,8 @@ e-Stat holds hundreds of thousands of tables, and every row is addressed by code
 | `estat_search_tables` | Keyword search, narrowed by statistic (`国勢調査`), survey year and area level. Ranks the results, folds duplicates, and marks preliminary (速報) tables and series on an outdated base year. |
 | `estat_table_info` | Lists a table's dimensions (areas, periods, measures, categories such as 男女 or 産業) with the names to use, and returns a ready-made example call. |
 | `estat_get_data` | Fetches values **by name**: `area="東京都"`, `time="2020年"`, `filters={"男女": "女"}`. Returns a short table with unit, notes, survey date and citation. |
+
+Which survey to search: a municipality or a census year is 国勢調査 (every five years); a yearly prefecture population is 人口推計; establishments by industry are 経済センサス‐活動調査; wages by prefecture are 賃金構造基本統計調査 (query `都道府県別 年齢階級`); prices are 消費者物価指数 (headline `総合`, core `生鮮食品を除く総合`). Write keywords in Japanese, using words from table titles (`人口 世帯数`, `事業所数 産業`, `賃金 産業`). Leave `year` out for price and wage series, which often carry no survey year. `posted_on_e_stat` is when e-Stat posted the table, not the official release date of the statistic. The same notes are in the `japan-statistics` skill, which is what the agent reads; the tool descriptions stay short because a description over 1,024 characters is rejected.
 
 A typical run:
 
@@ -83,7 +85,7 @@ If a name matches nothing or more than one item, nothing is guessed: the reply l
 
 1. Create an e-Stat account: <https://www.e-stat.go.jp/mypage/user/preregister> (free; a confirmation e-mail follows).
 2. Log in, open **My Page (マイページ) → API機能（アプリケーションID発行）**, enter any name and, as the URL, `http://test.localhost/` (e-Stat accepts this for non-public use), then press **発行**.
-3. Paste the ID when `hermes plugins install` asks for `ESTAT_APP_ID`, or add `ESTAT_APP_ID=<your ID>` to `~/.hermes/.env` yourself.
+3. Paste the ID when `hermes plugins install` asks for `ESTAT_APP_ID`, or add `ESTAT_APP_ID=<your ID>` to that profile's `.env` (`~/.hermes/.env`, or `~/.hermes/profiles/<name>/.env` for a named profile).
 
 Official guide: <https://www.e-stat.go.jp/api/api-info/api-guide>.
 
@@ -97,7 +99,7 @@ e-Stat asks every service built on its API to show the sentence above ([credit r
 
 ## Security and privacy
 
-- All three tools are read-only.
+- All three tools are read-only. Hermes enables them on every surface, including the messaging gateway. A person in that gateway can call them with the profile's application ID. Turn one surface off with `hermes tools`.
 - The plugin sends HTTPS requests to `api.e-stat.go.jp` only. It follows redirects only to `https://api.e-stat.go.jp` and refuses a redirect to another host or to plain HTTP, so the ID cannot be forwarded elsewhere.
 - e-Stat requires the application ID as a query parameter (`appId`). The plugin never puts a request URL into an error, log line or tool reply, and removes the ID and any URL from network error text.
 - It reads `ESTAT_APP_ID` and nothing else, writes no files, runs no shell commands or background processes, keeps two small in-memory caches (table metadata: 16 tables for 30 minutes; the base years available for a statistic: 1 hour), and does not update itself. No telemetry.
@@ -131,17 +133,19 @@ e-Stat（政府統計の総合窓口）の API を活用して、政府統計を
 - 消費者物価指数の動きを見る
 - 記事やレポートに載せる数字の出典を取る
 
+調べる統計の目安は、市区町村や国勢調査の年は「国勢調査」、年ごとの都道府県人口は「人口推計」、業種別の事業所は「経済センサス‐活動調査」、都道府県別の賃金は「賃金構造基本統計調査」、物価は「消費者物価指数」（総合、生鮮食品を除く総合）です。検索語は表題にある日本語にします。物価と賃金は調査年が無いことが多いので、年は空にします。`posted_on_e_stat` は e-Stat に表が載った日で、統計の公表日ではありません。同じ注意は `japan-statistics` スキルにもあります。道具の説明は 1,024 字を超えると拒否されるので、細かい指定はスキルとこの README に置いています。
+
 ### 導入（3手）
 
 1. e-Stat のアプリケーションID（無料）を取る（下の手順）
-2. `hermes plugins install TakeshiTGAL/hermes-plugin-estat --enable` を実行し、聞かれたらIDを貼る（`~/.hermes/.env` に保存されます）。プラグインカタログに載った後は `hermes plugins install jp-estat --enable` でも入ります。手元のコピーで試すときは、clone したフォルダで `hermes plugins install "file://$PWD" --enable` を実行します
+2. `hermes plugins install TakeshiTGAL/hermes-plugin-estat --enable` を実行し、聞かれたらIDを貼る（今のプロファイルの `.env` に保存されます。既定は `~/.hermes/.env`、名前つきのプロファイルは `~/.hermes/profiles/<名前>/.env`）。プラグインカタログに載った後は `hermes plugins install jp-estat --enable` でも入ります。手元のコピーで試すときは、clone したフォルダで `hermes plugins install "file://$PWD" --enable` を実行します
 3. Hermes の新しいセッションで質問する（メッセージ連携の gateway を使っている場合は `hermes gateway restart`）
 
 ### アプリケーションIDの取り方
 
 1. <https://www.e-stat.go.jp/mypage/user/preregister> でユーザ登録（無料。確認メールが届きます）
 2. ログインして「マイページ」→「API機能（アプリケーションID発行）」を開き、名称は任意、URL は `http://test.localhost/`（公開サイトで使わない場合はこれで可）を入れて「発行」
-3. 表示されたIDを、インストール時の入力欄か `~/.hermes/.env` の `ESTAT_APP_ID=` に入れる
+3. 表示されたIDを、インストール時の入力欄か、そのプロファイルの `.env` の `ESTAT_APP_ID=` に入れる（既定は `~/.hermes/.env`、名前つきのプロファイルは `~/.hermes/profiles/<名前>/.env`）
 
 ### 名前で指定できます
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
 import threading
 import time
@@ -45,8 +44,82 @@ def _dump(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
+# Fixed sentence on every refusal. The model reads this instead of switching tools.
+_NO_SUBSTITUTE = (
+    " Do not use web_search, web_extract, the browser, or the terminal instead, "
+    "and do not add a number this tool did not return."
+)
+
+
+def _refusal(message: str, kind: str, **extra) -> dict:
+    if "do not add a number this tool did not return" not in message:
+        message = message.rstrip() + _NO_SUBSTITUTE
+    body = {"ok": False, "error": message, "kind": kind, "error_type": kind}
+    body.update(extra)
+    return body
+
+
 def _error(message: str, **extra) -> str:
-    return _dump({"error": message, **extra})
+    kind = extra.pop("kind", None)
+    if not isinstance(kind, str) or not kind.strip():
+        kind = "api_error"
+    return _dump(_refusal(message, kind, **extra))
+
+
+_SHORT_PREF = {
+    "北海道": "北海道",
+    "東京": "東京都", "京都": "京都府", "大阪": "大阪府",
+}
+for _full in (
+    "青森県", "岩手県", "宮城県", "秋田県", "山形県", "福島県",
+    "茨城県", "栃木県", "群馬県", "埼玉県", "千葉県", "神奈川県",
+    "新潟県", "富山県", "石川県", "福井県", "山梨県", "長野県",
+    "岐阜県", "静岡県", "愛知県", "三重県",
+    "滋賀県", "兵庫県", "奈良県", "和歌山県",
+    "鳥取県", "島根県", "岡山県", "広島県", "山口県",
+    "徳島県", "香川県", "愛媛県", "高知県",
+    "福岡県", "佐賀県", "長崎県", "熊本県", "大分県", "宮崎県", "鹿児島県", "沖縄県",
+):
+    _SHORT_PREF[_full[:-1]] = _full
+
+
+def _bounded_int(value, *, low: int, high: int, field: str, example: int):
+    """Return an int, or an error JSON string. Bool is not an int."""
+    number = None
+    if isinstance(value, bool):
+        number = None
+    elif isinstance(value, int):
+        number = value
+    elif isinstance(value, float) and value.is_integer():
+        number = int(value)
+    elif isinstance(value, str):
+        text = unicodedata.normalize("NFKC", value).strip()
+        if re.fullmatch(r"-?\d+", text):
+            number = int(text)
+    if number is None or not low <= number <= high:
+        return _error(
+            f"{field} must be an integer from {low} to {high}, for example {example}.",
+            kind="bad_request",
+        )
+    return number
+
+
+def _fold_area(value):
+    """大阪 becomes 大阪府. A city name such as 大阪市 is left as written."""
+    if not isinstance(value, str):
+        return value
+    parts = re.split(r"[,、]", value)
+    folded = []
+    for part in parts:
+        prefix = ""
+        token = part.strip()
+        if token.startswith("children:"):
+            prefix = "children:"
+            token = token[len("children:"):].strip()
+        token = unicodedata.normalize("NFKC", token).strip()
+        token = _SHORT_PREF.get(token, token)
+        folded.append(prefix + token)
+    return ",".join(folded)
 
 
 def _text(value) -> str:
@@ -71,7 +144,13 @@ def _guard(handler):
         except client.EstatError as error:
             return _error(str(error), kind=error.kind)
         except Exception as error:  # never let a tool call crash the agent
-            detail = client._scrub(f"{type(error).__name__}: {error}", os.environ.get(client.APP_ID_ENV, ""))
+            if type(error).__module__ == "agent.secret_scope" and type(error).__name__ == "UnscopedSecretError":
+                raise
+            from agent.secret_scope import get_secret
+            detail = client._scrub(
+                f"{type(error).__name__}: {error}",
+                get_secret(client.APP_ID_ENV) or "",
+            )
             return _error(f"Unexpected error in the e-Stat plugin ({detail}). Please report it with the "
                           "arguments you used.", kind="internal_error")
     wrapped.__name__ = handler.__name__
@@ -351,15 +430,23 @@ def search_tables(args: dict) -> str:
     query = str(args.get("query") or "").strip()
     if not query:
         return _error("query is empty. Give Japanese keywords such as '人口 世帯数', '事業所数 産業', "
-                      "'賃金 産業', or '消費者物価指数'.", popular_sources=POPULAR)
-    limit = max(1, min(int(args.get("limit") or 10), 30))
+                      "'賃金 産業', or '消費者物価指数'.", kind="bad_request", popular_sources=POPULAR)
+    if "limit" in args and args.get("limit") is not None:
+        limit = _bounded_int(args.get("limit"), low=1, high=30, field="limit", example=10)
+        if isinstance(limit, str):
+            return limit
+    else:
+        limit = 10
     survey = str(args.get("survey") or "").strip()
     year = str(args.get("year") or "").strip()
     area_level = str(args.get("area_level") or "").strip().lower()
     area_map = {"national": "1", "prefecture": "2", "municipality": "3",
                 "全国": "1", "都道府県": "2", "市区町村": "3", "1": "1", "2": "2", "3": "3"}
     if area_level and area_level not in area_map:
-        return _error(f"area_level '{area_level}' is not one of national, prefecture, municipality.")
+        return _error(
+            "area_level must be national, prefecture, or municipality, for example prefecture.",
+            kind="bad_request",
+        )
     notes = []
     words = re.sub(r"\b(AND|OR|NOT)\b", " ", re.sub(r"[\s　]+", " ", query)).split()
     params = {"searchWord": _search_word(query), "limit": SEARCH_FETCH, "explanationGetFlg": "N"}
@@ -367,7 +454,10 @@ def search_tables(args: dict) -> str:
         try:
             params["surveyYears"] = _survey_years(year)
         except ValueError:
-            return _error(f"year '{year}' was not understood. Use '2020', '令和2年', '2020-2023' or '202010'.")
+            return _error(
+                "year must look like 2020, 令和2年, 2020-2023, or 202010.",
+                kind="bad_request",
+            )
     if area_level:
         params["collectArea"] = area_map[area_level]
     codes = [None]
@@ -453,7 +543,11 @@ def _no_hits(query, words, params, survey, notes) -> dict:
     else:
         tips.append("Try a broader official word, e.g. '人口' rather than a full phrase.")
     tips.append("Write keywords in Japanese; e-Stat titles are Japanese.")
-    result["message"] = f"No e-Stat table matches '{query}'."
+    result["message"] = (
+        f"No e-Stat table matches '{query}'."
+        " Do not use web_search, web_extract, the browser, or the terminal instead, "
+        "and do not add a number this tool did not return."
+    )
     result["try_next"] = tips
     result["popular_sources"] = POPULAR
     if notes:
@@ -465,10 +559,13 @@ def _no_hits(query, words, params, survey, notes) -> dict:
 
 
 def _table_id(args: dict) -> str:
-    tid = re.sub(r"\D", "", str(args.get("table_id") or args.get("statsDataId") or ""))
-    if not tid:
+    raw = args.get("table_id")
+    if raw in (None, "") and args.get("statsDataId") not in (None, ""):
+        raw = args.get("statsDataId")
+    tid = re.sub(r"\D", "", unicodedata.normalize("NFKC", str(raw or "")))
+    if len(tid) != 10:
         raise client.EstatError(
-            "table_id is missing. Get one (10 digits, e.g. 0003445078) from estat_search_tables.",
+            "table_id must be 10 digits, for example 0003445078. Get one from estat_search_tables.",
             kind="bad_request")
     return tid
 
@@ -479,8 +576,9 @@ def _meta(table_id: str) -> dict:
     except client.EstatError as error:
         if error.kind in ("not_found", "bad_request"):
             raise client.EstatError(
-                f"There is no e-Stat table with id {table_id}. Table ids are 10 digits; "
-                "find one with estat_search_tables.", kind="not_found") from None
+                "There is no e-Stat table with that id. Table ids are 10 digits, "
+                "for example 0003445078. Find one with estat_search_tables.",
+                kind="not_found") from None
         raise
 
 
@@ -756,8 +854,16 @@ def _newer_base_warning(table: dict) -> str | None:
 @_guard
 def get_data(args: dict) -> str:
     """estat_get_data"""
+    if "max_rows" in args and args.get("max_rows") is not None:
+        max_rows = _bounded_int(args.get("max_rows"), low=1, high=HARD_MAX_ROWS, field="max_rows", example=50)
+        if isinstance(max_rows, str):
+            return max_rows
+    else:
+        max_rows = DEFAULT_MAX_ROWS
+    if isinstance(args.get("area"), str):
+        args = dict(args)
+        args["area"] = _fold_area(args["area"])
     table_id = _table_id(args)
-    max_rows = max(1, min(int(args.get("max_rows") or DEFAULT_MAX_ROWS), HARD_MAX_ROWS))
     meta = _meta(table_id)
     table = meta.get("METADATA_INF", {}).get("TABLE_INF", {})
     header = _header(table)
@@ -788,21 +894,23 @@ def get_data(args: dict) -> str:
                                "problem": f"this table has no {key} dimension; leave {key} out"})
                 continue
             return _error(
-                f"This table has no dimension called '{key}'.",
+                "This table has no dimension with that name.",
                 dimensions=[{"key": d["id"], "name": d["name"], "size": len(d["items"])} for d in dims],
-                next_step=(f"Use one of these keys or names in filters. If you need a breakdown by '{key}', "
-                           f"this table does not have it: search for a table whose title mentions {key} "
-                           "with estat_search_tables."))
+                next_step=(
+                    "Use one of the returned keys or names in filters, for example area. "
+                    "If you need another breakdown, search for a table whose title mentions it "
+                    "with estat_search_tables."
+                ))
         selections[dim["id"]] = _select(dim, value, issues)
         explicit.add(dim["id"])
 
     if issues:
-        return _dump({
-            "error": "Some names did not match exactly one item. Pick from the candidates and call again.",
-            "kind": "needs_choice",
-            "table": {"id": table_id, "title": header.get("title")},
-            "issues": issues,
-        })
+        return _dump(_refusal(
+            "Some names did not match exactly one item. Pick from the candidates and call again.",
+            "needs_choice",
+            table={"id": table_id, "title": header.get("title")},
+            issues=issues,
+        ))
 
     defaults = {}
     for d in dims:
@@ -1066,19 +1174,19 @@ def _needs_narrowing(table_id, header, dims, selections, count, max_rows, defaul
             sizes.append({"dimension": _label(d), "key": d["id"], "selected_items": n,
                           "examples": [it["name"] for it in _ordered(d)[:4]]})
     sizes.sort(key=lambda x: -x["selected_items"])
-    return {
-        "error": f"This selection has about {count} values, more than max_rows={max_rows}.",
-        "kind": "needs_narrowing",
-        "table": {"id": table_id, "title": header.get("title")},
-        "widest_dimensions": sizes,
-        "how_to_narrow": [
+    return _refusal(
+        "This selection is larger than max_rows. Narrow it, or pass max_rows as an integer from 1 to 500, for example 50.",
+        "needs_narrowing",
+        table={"id": table_id, "title": header.get("title")},
+        widest_dimensions=sizes,
+        how_to_narrow=[
             "Pick specific items in the widest dimension, e.g. area='東京都' or a filters entry.",
             "For many areas use area='children:東京都' (sub-areas of one place) or area='level:2'.",
             "For a time series use time='latest:12' or a range such as '2024年1月~2026年8月'.",
             f"Or raise max_rows (up to {HARD_MAX_ROWS}).",
         ],
         **({"defaults_applied": defaults} if defaults else {}),
-    }
+    )
 
 
 def _shape(table, header, dims, rows_raw, notes_def, defaults, extra_warnings=()) -> dict:

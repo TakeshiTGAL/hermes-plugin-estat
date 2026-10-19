@@ -1,6 +1,6 @@
 name: jp-estat
-version: 0.1.0
-requires_hermes: ">=0.18"
+version: 0.1.4
+requires_hermes: ">=0.21.4"
 description: >-
   Japanese government statistics for Hermes Agent, built on the e-Stat API
   (population, households, establishments by industry, wages, consumer prices).

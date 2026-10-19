@@ -11,7 +11,6 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
-import os
 import re
 import threading
 import time
@@ -25,7 +24,7 @@ API_BASE = f"https://{API_HOST}/rest/3.0/app/json/"
 APP_ID_ENV = "ESTAT_APP_ID"
 SIGNUP_URL = "https://www.e-stat.go.jp/mypage/user/preregister"
 GUIDE_URL = "https://www.e-stat.go.jp/api/api-info/api-guide"
-USER_AGENT = "hermes-plugin-estat/0.1.0"
+USER_AGENT = "hermes-plugin-estat/0.1.4"
 TIMEOUT_SECONDS = 20          # one HTTP request
 CALL_BUDGET_SECONDS = 45      # one tool call, all of its requests together
 RETRY_DELAY_SECONDS = 1.5
@@ -56,7 +55,8 @@ class AppIdError(EstatError):
 
 
 def _app_id() -> str:
-    value = os.environ.get(APP_ID_ENV, "").strip()
+    from agent.secret_scope import get_secret
+    value = (get_secret(APP_ID_ENV) or "").strip()
     if not value:
         raise AppIdError(f"{APP_ID_ENV} is not set, so e-Stat cannot be queried. {APP_ID_STEPS}")
     return value
@@ -109,11 +109,13 @@ class _SameHostRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-_opener = urllib.request.build_opener(_SameHostRedirects)
+def _build_opener():
+    """Ignore a proxy from the environment so the application ID is not sent to it."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _SameHostRedirects)
 
 
 def _open(request, timeout):
-    return _opener.open(request, timeout=timeout)
+    return _build_opener().open(request, timeout=timeout)
 
 
 def _http_get(endpoint: str, params: dict, app_id: str) -> dict:

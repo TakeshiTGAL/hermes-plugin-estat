@@ -1,4 +1,5 @@
 import json
+import re
 import urllib.error
 from pathlib import Path
 
@@ -7,6 +8,16 @@ import yaml
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 TOOL_NAMES = ["estat_search_tables", "estat_table_info", "estat_get_data"]
+SKILL_NAME = "japan-statistics"
+SKILL_LEAD = "日本の公的な数字を聞かれたら、web_search の前に tool_search で e-Stat の道具を探し、tool_call で呼ぶ。"
+# Same sentence end as Hermes v0.22 tools/tool_search_catalog.py _short_desc.
+_SENTENCE_END_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)[.!?](?=\s|$)")
+
+
+def _first_sentence(description: str) -> str:
+    text = " ".join((description or "").split())
+    match = _SENTENCE_END_RE.search(text)
+    return text[: match.end()] if match else text
 
 
 # --- registration and manifest --------------------------------------------------------
@@ -14,13 +25,25 @@ TOOL_NAMES = ["estat_search_tables", "estat_table_info", "estat_get_data"]
 
 def test_register_wires_three_tools_to_the_estat_toolset(plugin):
     registered = {}
+    skills = {}
 
     class Ctx:
         def register_tool(self, name, toolset, schema, handler, **kwargs):
             registered[name] = (toolset, schema, handler, kwargs)
 
+        def register_skill(self, name, path, description="", frontmatter=None):
+            skills[name] = (path, description, frontmatter)
+
     plugin.register(Ctx())
     assert list(registered) == TOOL_NAMES
+    assert SKILL_NAME in skills
+    skill_path, skill_desc, _front = skills[SKILL_NAME]
+    assert skill_path.is_file()
+    skill_text = skill_path.read_text(encoding="utf-8")
+    assert skill_desc in skill_text
+    assert skill_text.split("---", 2)[2].lstrip("\n").startswith(SKILL_LEAD)
+    for word in ("Japan statistics", "population", "households", "prices", "wages", "prefectures"):
+        assert word in skill_desc
     for name, (toolset, schema, handler, kwargs) in registered.items():
         assert toolset == "estat"
         assert schema["name"] == name
@@ -36,13 +59,16 @@ def test_manifest_declares_exactly_what_is_registered(plugin):
         def register_tool(self, name, toolset, schema, handler, **kwargs):
             registered[name] = kwargs["requires_env"]
 
+        def register_skill(self, name, path, description="", frontmatter=None):
+            return None
+
     plugin.register(Ctx())
     assert manifest["name"] == "jp-estat"
     assert manifest["provides_tools"] == list(registered)
     assert "provides_hooks" not in manifest and "provides_middleware" not in manifest
     assert [e["name"] for e in manifest["requires_env"]] == ["ESTAT_APP_ID"]
     assert all(env == ["ESTAT_APP_ID"] for env in registered.values())
-    assert manifest["requires_hermes"] == ">=0.18"
+    assert manifest["requires_hermes"] == ">=0.21.4"
     assert plugin.client.USER_AGENT.endswith("/" + manifest["version"])
 
 
@@ -51,7 +77,14 @@ def test_schemas_are_valid_function_definitions(plugin):
         params = schema["parameters"]
         assert params["type"] == "object"
         assert set(params["required"]) <= set(params["properties"])
-        assert len(schema["description"]) > 200
+        assert 200 < len(schema["description"]) <= 1024
+        sentence = _first_sentence(schema["description"])
+        assert len(sentence) <= 60, sentence
+        assert not sentence.lower().startswith("read-only"), sentence
+    get_data = plugin.schemas.BY_NAME["estat_get_data"]["description"]
+    assert "do not add a remembered or approximate figure" in get_data
+    query = plugin.schemas.BY_NAME["estat_search_tables"]["parameters"]["properties"]["query"]["description"]
+    assert "do not switch to web_search" in query
 
 
 # --- estat_get_data: numbers that must match the published figures --------------------
@@ -157,7 +190,8 @@ def test_unknown_area_suggests_close_names(run):
 
 def test_unknown_dimension_lists_the_real_ones(run):
     out = run("estat_get_data", {"table_id": "0003445078", "filters": {"年齢": "20歳"}})
-    assert "no dimension called '年齢'" in out["error"]
+    assert out["error_type"] == "api_error" or "dimension" in out["error"]
+    assert "年齢" not in out["error"]
     assert {d["key"] for d in out["dimensions"]} == {"tab", "cat01", "area", "time"}
     assert "estat_search_tables" in out["next_step"]
 
@@ -246,8 +280,10 @@ def test_missing_app_id_explains_how_to_get_one(plugin, monkeypatch):
     monkeypatch.delenv("ESTAT_APP_ID", raising=False)
     out = json.loads(plugin.tools.HANDLERS["estat_search_tables"]({"query": "人口"}))
     assert out["kind"] == "app_id_missing_or_invalid"
+    assert out["error_type"] == "app_id_missing_or_invalid"
     assert "https://www.e-stat.go.jp/mypage/user/preregister" in out["error"]
     assert ".env file in your Hermes home" in out["error"]
+    assert "do not add a number this tool did not return" in out["error"]
 
 
 def test_rejected_app_id_explains_how_to_fix_it(run, api):
@@ -341,3 +377,117 @@ def test_failed_base_year_check_still_warns(plugin, api, monkeypatch):
     monkeypatch.setattr(plugin.client, "call", boom)
     table = {"STATISTICS_NAME": "2020年基準消費者物価指数", "STAT_NAME": {"@code": "00200573", "$": "消費者物価指数"}}
     assert "could not check" in plugin.tools._newer_base_warning(table)
+
+
+_MISSING = "ESTAT_APP_ID is not set, so e-Stat cannot be queried."
+_ENV_READ = __import__("re").compile(
+    r"""os\s*\.\s*(?:getenv\s*\(|environ\s*\.\s*get\s*\(|environ\s*\[\s*)\s*(?:['\"]ESTAT_APP_ID['\"]|APP_ID_ENV)"""
+)
+
+
+def _real_scope():
+    """These tests need Hermes's real agent.secret_scope.
+
+    The stand-in in conftest is importable, so importorskip alone does not skip.
+    """
+    scope = pytest.importorskip("agent.secret_scope")
+    if getattr(scope, "_JP_ESTAT_STUB", False):
+        pytest.skip("real agent.secret_scope is required")
+    return scope
+
+
+def _release_scope(scope, token):
+    if token is not None:
+        try:
+            scope.reset_secret_scope(token)
+        except ValueError:
+            pass
+    scope.set_secret_scope(None)
+    scope.set_multiplex_active(False)
+
+
+def test_scope_value_is_used_when_environ_differs(plugin, api, monkeypatch):
+    scope = _real_scope()
+    monkeypatch.setenv("ESTAT_APP_ID", "env-id")
+    token = scope.set_secret_scope({"ESTAT_APP_ID": "scope-id"})
+    try:
+        plugin.client.call("getStatsList", {"searchWord": "人口"})
+    finally:
+        _release_scope(scope, token)
+    assert api.app_ids == {"scope-id"}
+
+
+def test_multiplex_scope_miss_does_not_read_environ(plugin, api, monkeypatch):
+    scope = _real_scope()
+    monkeypatch.setenv("ESTAT_APP_ID", "env-id")
+    scope.set_multiplex_active(True)
+    token = scope.set_secret_scope({"UNRELATED": "present"})
+    try:
+        raw = plugin.tools.HANDLERS["estat_search_tables"]({"query": "人口"})
+    finally:
+        _release_scope(scope, token)
+    body = json.loads(raw)
+    assert body["kind"] == "app_id_missing_or_invalid"
+    assert body["error"].startswith(_MISSING)
+    assert "env-id" not in raw
+    assert api.app_ids == set()
+
+
+def test_unscoped_multiplex_raises(plugin, monkeypatch):
+    scope = _real_scope()
+    monkeypatch.setenv("ESTAT_APP_ID", "env-id")
+    scope.set_multiplex_active(True)
+    token = scope.set_secret_scope(None)
+    try:
+        with pytest.raises(scope.UnscopedSecretError):
+            plugin.tools.HANDLERS["estat_search_tables"]({"query": "人口"})
+    finally:
+        _release_scope(scope, token)
+
+
+def test_unset_credentials_keep_the_fixed_error(plugin, monkeypatch):
+    scope = _real_scope()
+    monkeypatch.delenv("ESTAT_APP_ID", raising=False)
+    cleared = scope.set_secret_scope(None)
+    scope.set_multiplex_active(False)
+    try:
+        body = json.loads(plugin.tools.HANDLERS["estat_search_tables"]({"query": "人口"}))
+    finally:
+        _release_scope(scope, cleared)
+    assert body["kind"] == "app_id_missing_or_invalid"
+    assert body["error"].startswith(_MISSING)
+
+
+def test_plugin_code_does_not_read_estat_app_id_from_environ():
+    root = Path(__file__).resolve().parents[1]
+    for path in sorted(root.rglob("*.py")):
+        if "tests" in path.parts:
+            continue
+        assert _ENV_READ.search(path.read_text(encoding="utf-8")) is None, path.name
+
+
+def test_opener_ignores_https_proxy(plugin, monkeypatch):
+    import socket
+    import urllib.request
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:8443")
+    monkeypatch.setenv("https_proxy", "http://proxy.test:8443")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.test:8443")
+    monkeypatch.setenv("http_proxy", "http://proxy.test:8443")
+    opener = plugin.client._build_opener()
+    targets = []
+
+    def blocked(address, *args, **kwargs):
+        targets.append(address)
+        raise OSError("blocked")
+
+    monkeypatch.setattr(socket, "create_connection", blocked)
+    request = urllib.request.Request("https://api.e-stat.go.jp/rest/3.0/app/json/getStatsList")
+    try:
+        opener.open(request, timeout=1)
+    except Exception:
+        pass
+    assert targets
+    hosts = [item[0] if isinstance(item, tuple) else item for item in targets]
+    assert hosts[0] == "api.e-stat.go.jp"
+    assert "proxy.test" not in hosts

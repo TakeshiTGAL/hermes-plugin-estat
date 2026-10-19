@@ -2,12 +2,18 @@
 
 The fake API answers getStatsList / getMetaInfo / getStatsData from the JSON in
 tests/fixtures, applying the same cd*/lv*/cntGetFlg/limit filtering e-Stat does,
-so the tests run offline and need no application ID.
+so the tests run offline and need no application ID. Sockets are blocked for the
+whole session. Without Hermes, a stand-in agent.secret_scope reads ESTAT_APP_ID
+from the environment so the suite still runs. Tests that need the real scope
+skip that stand-in: putting it in sys.modules makes pytest.importorskip succeed.
 """
 
 import importlib.util
 import json
+import os
+import socket
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -32,9 +38,74 @@ def fixture(name):
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
+def _install_secret_scope_stub():
+    """Read ESTAT_APP_ID from the environment when Hermes is not installed."""
+    agent = sys.modules.get("agent")
+    if agent is None:
+        agent = types.ModuleType("agent")
+        agent.__path__ = []
+        sys.modules["agent"] = agent
+    scope = types.ModuleType("agent.secret_scope")
+    scope._JP_ESTAT_STUB = True
+
+    def get_secret(name, default=None):
+        value = os.environ.get(name)
+        return default if value is None else value
+
+    scope.get_secret = get_secret
+    scope.UnscopedSecretError = type("UnscopedSecretError", (RuntimeError,), {})
+    scope.set_secret_scope = lambda mapping: None
+    scope.reset_secret_scope = lambda token: None
+    scope.set_multiplex_active = lambda active: None
+    sys.modules["agent.secret_scope"] = scope
+    setattr(agent, "secret_scope", scope)
+
+
+def _real_secret_scope():
+    try:
+        import agent.secret_scope as scope
+    except ImportError:
+        return None
+    if getattr(scope, "_JP_ESTAT_STUB", False):
+        return None
+    return scope
+
+
+if _real_secret_scope() is None:
+    _install_secret_scope_stub()
+
+
 @pytest.fixture(scope="session")
 def plugin():
     return sys.modules.get(PACKAGE) or _load_plugin()
+
+
+@pytest.fixture(autouse=True)
+def _reset_secret_scope():
+    scope = sys.modules.get("agent.secret_scope")
+    if scope is None:
+        yield
+        return
+    scope.set_multiplex_active(False)
+    token = scope.set_secret_scope(None)
+    try:
+        yield
+    finally:
+        try:
+            scope.reset_secret_scope(token)
+        except ValueError:
+            pass
+        scope.set_secret_scope(None)
+        scope.set_multiplex_active(False)
+
+
+@pytest.fixture(autouse=True)
+def _block_network(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("a test tried to open a real network connection")
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(socket.socket, "connect", refuse)
 
 
 class FakeEstat:
