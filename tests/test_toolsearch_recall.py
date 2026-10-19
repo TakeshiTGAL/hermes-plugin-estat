@@ -1,5 +1,6 @@
 """Ten English requests rank this plugin in Tool Search top 5, beside Hermes core tools."""
 import importlib.util
+import re
 import os
 import subprocess
 import sys
@@ -44,7 +45,7 @@ def _hermes_paths():
 
 def _load():
     root = Path(__file__).resolve().parents[1]
-    key = "recall_" + root.name.replace("-", "_")
+    key = "recall_" + re.sub(r"\W", "_", root.name)
     spec = importlib.util.spec_from_file_location(
         key, root / "__init__.py", submodule_search_locations=[str(root)])
     module = importlib.util.module_from_spec(spec)
