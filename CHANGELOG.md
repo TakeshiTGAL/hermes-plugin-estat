@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.5
+
+- Show setup notes for ESTAT_APP_ID, two first prompts and where to report issues right after `hermes plugins install` (after-install.md).
+
 ## 0.1.4
 
 With Tool Search left at its default, this plugin's tools are hidden, so the skill no longer sets requires_toolsets and stays in the model's skill list.

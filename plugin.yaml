@@ -1,5 +1,5 @@
 name: jp-estat
-version: 0.1.4
+version: 0.1.5
 requires_hermes: ">=0.21.4"
 description: >-
   Japanese government statistics for Hermes Agent, built on the e-Stat API
